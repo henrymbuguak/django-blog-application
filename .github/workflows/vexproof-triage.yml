@@ -1,7 +1,8 @@
 # Triage a project's dependency alerts on each pull request.
 #
 # Copy this to .github/workflows/vexproof-triage.yml in the project to check. Two parts:
-#   - the gate calls the vexproof command line and uses no model;
+#   - the gate calls the vexproof command line and uses no model. The run keeps the scan and the
+#     OpenVEX file as an artifact, and shows the counts on its summary page;
 #   - the summary asks Claude to write up the scan, and is skipped without an ANTHROPIC_API_KEY
 #     secret. GitHub gives no secrets to pull requests from forks, so those get the gate only.
 #
@@ -58,6 +59,39 @@ jobs:
         run: >-
           uv run --no-sync vexproof scan ../project --no-model
           --json "$RUNNER_TEMP/findings.json" --openvex "$RUNNER_TEMP/openvex.json"
+
+      - name: Write the counts to the job summary
+        run: |
+          jq -r '
+            def count(v): map(select((.verdict // "under_investigation") == v)) | length;
+            .findings
+            | "## vexproof: \(length) alerts",
+              "",
+              "| Verdict | Alerts |",
+              "| --- | --- |",
+              "| Proven reachable | \(count("affected")) |",
+              "| Open: nothing is proven, so not safe | \(count("under_investigation")) |",
+              "| Cleared by vexproof, not approved by a person | \(count("not_affected")) |",
+              "",
+              "| Package | Alerts not cleared | Known exploited |",
+              "| --- | --- | --- |",
+              (map(select(.verdict != "not_affected"))
+                | group_by([.package.name, .package.version])
+                | sort_by([-(map(select(.signals.in_kev)) | length), -length])[]
+                | "| \(.[0].package.name) \(.[0].package.version) | \(length) | \(map(select(.signals.in_kev)) | length) |"),
+              "",
+              "The full scan and the OpenVEX file are in the run'"'"'s artifact, `vexproof`."
+          ' "$RUNNER_TEMP/findings.json" >> "$GITHUB_STEP_SUMMARY"
+
+      # On a public repository anyone signed in to GitHub can download this
+      - name: Keep the scan and the OpenVEX file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: vexproof
+          path: |
+            ${{ runner.temp }}/findings.json
+            ${{ runner.temp }}/openvex.json
+          if-no-files-found: error
 
       # The gate. Change the condition to your own policy. An alert vexproof cleared does not fail
       # it, although no person has approved the clear: the OpenVEX file says which those are.

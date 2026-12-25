@@ -1,0 +1,92 @@
+# Triage a project's dependency alerts on each pull request.
+#
+# Copy this to .github/workflows/vexproof-triage.yml in the project to check. Two parts:
+#   - the gate calls the vexproof command line and uses no model;
+#   - the summary asks Claude to write up the scan, and is skipped without an ANTHROPIC_API_KEY
+#     secret. GitHub gives no secrets to pull requests from forks, so those get the gate only.
+#
+# Nothing from the pull request is installed or run: vexproof reads the code, and Claude has no
+# tools except vexproof's read-only ones and scan_project.
+name: vexproof triage
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vexproof-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VEXPROOF_REF: v0.4.0  # the first release with this integration; or a full commit SHA
+  SYFT_VERSION: 1.54.1
+  SYFT_SHA256: c069905b391cc4c20a5ba65ad5c10be2a7ba074f8ea6ad203e24d14e303dad47
+  CLAUDE_CODE_VERSION: 2.1.346
+  MAX_BUDGET_USD: "1.00"  # Claude Code stops the summary at about this much
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: project
+          persist-credentials: false
+      - name: Check out vexproof
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: henrymbuguak/vexproof
+          ref: ${{ env.VEXPROOF_REF }}
+          path: vexproof
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      - name: Install Syft
+        run: |
+          curl -fsSLo syft.tgz "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "${SYFT_SHA256}  syft.tgz" | sha256sum -c -
+          sudo tar -xzf syft.tgz -C /usr/local/bin syft
+      - name: Install vexproof
+        working-directory: vexproof
+        run: uv sync --locked --no-dev --extra mcp
+
+      - name: Scan, without a model
+        working-directory: vexproof
+        run: >-
+          uv run --no-sync vexproof scan ../project --no-model
+          --json "$RUNNER_TEMP/findings.json" --openvex "$RUNNER_TEMP/openvex.json"
+
+      # The gate. Change the condition to your own policy. An alert vexproof cleared does not fail
+      # it, although no person has approved the clear: the OpenVEX file says which those are.
+      - name: Fail on a known-exploited alert that is not cleared
+        run: |
+          jq -r '.findings[] | select(.signals.in_kev and .verdict != "not_affected")
+            | "\(.package.name) \(.package.version): \(.advisory.id)"' \
+            "$RUNNER_TEMP/findings.json" > "$RUNNER_TEMP/blocking.txt"
+          cat "$RUNNER_TEMP/blocking.txt"
+          test ! -s "$RUNNER_TEMP/blocking.txt"
+
+      - name: Summarise with Claude
+        if: ${{ !cancelled() }}
+        continue-on-error: true  # the gate above decides, not the summary
+        working-directory: vexproof
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "No ANTHROPIC_API_KEY, so no summary."
+            exit 0
+          fi
+          npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+          # --bare loads no settings, hooks or instructions from any folder
+          claude -p "/vexproof:triage-dependency-alerts $GITHUB_WORKSPACE/project" \
+            --bare --plugin-dir integrations/claude-code \
+            --strict-mcp-config --mcp-config .mcp.json \
+            --tools "" --permission-mode dontAsk \
+            --allowedTools "mcp__vexproof__scan_project,mcp__vexproof__scan_status,mcp__vexproof__list_alerts,mcp__vexproof__get_alert,mcp__vexproof__explain_evidence" \
+            --model sonnet --max-turns 60 --max-budget-usd "$MAX_BUDGET_USD" \
+            > "$RUNNER_TEMP/summary.md"
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
